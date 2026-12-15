@@ -1,0 +1,156 @@
+---
+name: 01 Palo Alto VMSS Continuous Integration
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      terraform_cli_version:
+        description: 'Terraform CLI Version'
+        required: true
+        default: '1.14.9'
+        type: string
+
+jobs:
+  validate:
+    name: Validate Terraform
+    # Free GitHub Org uses repo-scoped 'self-hosted' runners (or 'ubuntu-latest' if state storage is public).
+    # On GitHub Enterprise (CUNY-CIS), replace with:
+    # runs-on:
+    #   group: <existing-alz-runner-group-name>
+    runs-on: self-hosted
+    environment: panfw-plan
+    env:
+      TF_REGISTRY_CLIENT_TIMEOUT: 60
+      TF_REGISTRY_DISCOVERY_RETRY: 5
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+          terraform_version: ${{ inputs.terraform_cli_version || '1.14.9' }}
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init (No Backend)
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if terraform init -backend=false; then
+              exit 0
+            fi
+            echo "terraform init failed (attempt ${attempt}/3); retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Mock Plan Tests
+        run: terraform test
+
+  plan:
+    name: Validate Terraform Plan
+    needs: validate
+    # On GitHub Enterprise (CUNY-CIS), replace with:
+    # runs-on:
+    #   group: <existing-alz-runner-group-name>
+    runs-on: self-hosted
+    concurrency: tfstate-nva-paloalto
+    environment: panfw-plan
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+    env:
+      ARM_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}"
+      ARM_SUBSCRIPTION_ID: "${{ vars.AZURE_SUBSCRIPTION_ID }}"
+      ARM_TENANT_ID: "${{ vars.AZURE_TENANT_ID }}"
+      ARM_USE_AZUREAD: true
+      ARM_USE_OIDC: true
+      TF_REGISTRY_CLIENT_TIMEOUT: 60
+      TF_REGISTRY_DISCOVERY_RETRY: 5
+      GOGC: "30"
+      GOMEMLIMIT: "1500MiB"
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+          terraform_version: ${{ inputs.terraform_cli_version || '1.14.9' }}
+
+      - name: Sign in to Azure for Optional Key Vault Secrets
+        if: vars.PANOS_KEY_VAULT_NAME != '' && (vars.PANOS_ADMIN_PASSWORD_SECRET_NAME != '' || vars.PANOS_VM_AUTH_KEY_SECRET_NAME != '')
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if terraform init \
+              -backend-config="resource_group_name=${{ vars.BACKEND_AZURE_RESOURCE_GROUP_NAME }}" \
+              -backend-config="storage_account_name=${{ vars.BACKEND_AZURE_STORAGE_ACCOUNT_NAME }}" \
+              -backend-config="container_name=${{ vars.BACKEND_AZURE_STORAGE_ACCOUNT_CONTAINER_NAME }}" \
+              -backend-config="key=terraform.tfstate"; then
+              exit 0
+            fi
+            echo "terraform init failed (attempt ${attempt}/3); retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Terraform Plan
+        id: plan
+        shell: bash
+        env:
+          KEY_VAULT_NAME: ${{ vars.PANOS_KEY_VAULT_NAME }}
+          PANOS_PASSWORD_SECRET_NAME: ${{ vars.PANOS_ADMIN_PASSWORD_SECRET_NAME }}
+          PANOS_AUTH_KEY_SECRET_NAME: ${{ vars.PANOS_VM_AUTH_KEY_SECRET_NAME }}
+          GH_PANOS_ADMIN_PASSWORD: ${{ secrets.PANOS_ADMIN_PASSWORD }}
+          GH_PANOS_VM_AUTH_KEY: ${{ secrets.PANOS_VM_AUTH_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          if [ -n "$KEY_VAULT_NAME" ] && [ -n "$PANOS_PASSWORD_SECRET_NAME" ]; then
+            pw="$(az keyvault secret show \
+              --vault-name "$KEY_VAULT_NAME" \
+              --name "$PANOS_PASSWORD_SECRET_NAME" \
+              --query value \
+              --output tsv | tr -d '\r')"
+            test -n "$pw" || { echo "PAN-OS admin password secret is empty" >&2; exit 1; }
+            printf '::add-mask::%s\n' "$pw"
+            export TF_VAR_panos_admin_password="$pw"
+            unset pw
+          elif [ -n "$GH_PANOS_ADMIN_PASSWORD" ]; then
+            export TF_VAR_panos_admin_password="$GH_PANOS_ADMIN_PASSWORD"
+          fi
+
+          if [ -n "$KEY_VAULT_NAME" ] && [ -n "$PANOS_AUTH_KEY_SECRET_NAME" ]; then
+            auth_key="$(az keyvault secret show \
+              --vault-name "$KEY_VAULT_NAME" \
+              --name "$PANOS_AUTH_KEY_SECRET_NAME" \
+              --query value \
+              --output tsv | tr -d '\r')"
+            test -n "$auth_key" || { echo "Panorama VM auth key secret is empty" >&2; exit 1; }
+            printf '::add-mask::%s\n' "$auth_key"
+            export TF_VAR_panos_vm_auth_key="$auth_key"
+            unset auth_key
+          elif [ -n "$GH_PANOS_VM_AUTH_KEY" ]; then
+            export TF_VAR_panos_vm_auth_key="$GH_PANOS_VM_AUTH_KEY"
+          fi
+
+          terraform plan -input=false

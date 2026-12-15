@@ -1,0 +1,210 @@
+---
+name: 02 Palo Alto VMSS Continuous Delivery
+on:
+  # Intentionally manual (workflow_dispatch) so merging PRs never triggers an unintended apply.
+  # Add 'push: { branches: [main] }' later if you want automatic CD runs gated by panfw-apply reviewers.
+  workflow_dispatch:
+    inputs:
+      terraform_action:
+        description: 'Terraform Action to perform'
+        required: true
+        default: 'apply'
+        type: choice
+        options:
+          - 'apply'
+          - 'destroy'
+      terraform_cli_version:
+        description: 'Terraform CLI Version'
+        required: true
+        default: '1.14.9'
+        type: string
+
+jobs:
+  plan:
+    name: Plan with Terraform
+    # Free GitHub Org uses repo-scoped 'self-hosted' runners (or 'ubuntu-latest' if state storage is public).
+    # On GitHub Enterprise (CUNY-CIS), replace with:
+    # runs-on:
+    #   group: <existing-alz-runner-group-name>
+    runs-on: self-hosted
+    concurrency: tfstate-nva-paloalto
+    environment: panfw-plan
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      ARM_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}"
+      ARM_SUBSCRIPTION_ID: "${{ vars.AZURE_SUBSCRIPTION_ID }}"
+      ARM_TENANT_ID: "${{ vars.AZURE_TENANT_ID }}"
+      ARM_USE_AZUREAD: true
+      ARM_USE_OIDC: true
+      TF_REGISTRY_CLIENT_TIMEOUT: 60
+      TF_REGISTRY_DISCOVERY_RETRY: 5
+      GOGC: "30"
+      GOMEMLIMIT: "1500MiB"
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+          terraform_version: ${{ inputs.terraform_cli_version || '1.14.9' }}
+
+      - name: Sign in to Azure for Optional Key Vault Secrets
+        if: vars.PANOS_KEY_VAULT_NAME != '' && (vars.PANOS_ADMIN_PASSWORD_SECRET_NAME != '' || vars.PANOS_VM_AUTH_KEY_SECRET_NAME != '')
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if terraform init \
+              -backend-config="resource_group_name=${{ vars.BACKEND_AZURE_RESOURCE_GROUP_NAME }}" \
+              -backend-config="storage_account_name=${{ vars.BACKEND_AZURE_STORAGE_ACCOUNT_NAME }}" \
+              -backend-config="container_name=${{ vars.BACKEND_AZURE_STORAGE_ACCOUNT_CONTAINER_NAME }}" \
+              -backend-config="key=terraform.tfstate"; then
+              exit 0
+            fi
+            echo "terraform init failed (attempt ${attempt}/3); retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Terraform Plan for ${{ inputs.terraform_action == 'destroy' && 'Destroy' || 'Apply' }}
+        shell: bash
+        env:
+          KEY_VAULT_NAME: ${{ vars.PANOS_KEY_VAULT_NAME }}
+          PANOS_PASSWORD_SECRET_NAME: ${{ vars.PANOS_ADMIN_PASSWORD_SECRET_NAME }}
+          PANOS_AUTH_KEY_SECRET_NAME: ${{ vars.PANOS_VM_AUTH_KEY_SECRET_NAME }}
+          GH_PANOS_ADMIN_PASSWORD: ${{ secrets.PANOS_ADMIN_PASSWORD }}
+          GH_PANOS_VM_AUTH_KEY: ${{ secrets.PANOS_VM_AUTH_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          if [ -n "$KEY_VAULT_NAME" ] && [ -n "$PANOS_PASSWORD_SECRET_NAME" ]; then
+            pw="$(az keyvault secret show \
+              --vault-name "$KEY_VAULT_NAME" \
+              --name "$PANOS_PASSWORD_SECRET_NAME" \
+              --query value \
+              --output tsv | tr -d '\r')"
+            test -n "$pw" || { echo "PAN-OS admin password secret is empty" >&2; exit 1; }
+            printf '::add-mask::%s\n' "$pw"
+            export TF_VAR_panos_admin_password="$pw"
+            unset pw
+          elif [ -n "$GH_PANOS_ADMIN_PASSWORD" ]; then
+            export TF_VAR_panos_admin_password="$GH_PANOS_ADMIN_PASSWORD"
+          fi
+
+          if [ -n "$KEY_VAULT_NAME" ] && [ -n "$PANOS_AUTH_KEY_SECRET_NAME" ]; then
+            auth_key="$(az keyvault secret show \
+              --vault-name "$KEY_VAULT_NAME" \
+              --name "$PANOS_AUTH_KEY_SECRET_NAME" \
+              --query value \
+              --output tsv | tr -d '\r')"
+            test -n "$auth_key" || { echo "Panorama VM auth key secret is empty" >&2; exit 1; }
+            printf '::add-mask::%s\n' "$auth_key"
+            export TF_VAR_panos_vm_auth_key="$auth_key"
+            unset auth_key
+          elif [ -n "$GH_PANOS_VM_AUTH_KEY" ]; then
+            export TF_VAR_panos_vm_auth_key="$GH_PANOS_VM_AUTH_KEY"
+          fi
+
+          # shellcheck disable=SC2086
+          terraform plan \
+            -out=tfplan \
+            -input=false \
+            ${{ inputs.terraform_action == 'destroy' && '-destroy' || '' }}
+
+      - name: Stage Module and Plan Artifact
+        shell: bash
+        run: |
+          mkdir -p staging
+          cp -r ./*.tf ./*.tfvars tfplan staging/
+          cp -f .terraform.lock.hcl staging/ 2>/dev/null || true
+
+      - name: Publish Plan Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nva-paloalto-vmss-plan
+          path: ./staging/
+          retention-days: 1
+
+  apply:
+    needs: plan
+    name: Apply with Terraform
+    # On GitHub Enterprise (CUNY-CIS), replace with:
+    # runs-on:
+    #   group: <existing-alz-runner-group-name>
+    runs-on: self-hosted
+    concurrency: tfstate-nva-paloalto
+    environment: panfw-apply
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      ARM_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}"
+      ARM_SUBSCRIPTION_ID: "${{ vars.AZURE_SUBSCRIPTION_ID }}"
+      ARM_TENANT_ID: "${{ vars.AZURE_TENANT_ID }}"
+      ARM_USE_AZUREAD: true
+      ARM_USE_OIDC: true
+      TF_REGISTRY_CLIENT_TIMEOUT: 60
+      TF_REGISTRY_DISCOVERY_RETRY: 5
+      GOGC: "30"
+      GOMEMLIMIT: "1500MiB"
+    steps:
+      - name: Download Plan Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nva-paloalto-vmss-plan
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+          terraform_version: ${{ inputs.terraform_cli_version || '1.14.9' }}
+
+      - name: Terraform Init
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if terraform init \
+              -backend-config="resource_group_name=${{ vars.BACKEND_AZURE_RESOURCE_GROUP_NAME }}" \
+              -backend-config="storage_account_name=${{ vars.BACKEND_AZURE_STORAGE_ACCOUNT_NAME }}" \
+              -backend-config="container_name=${{ vars.BACKEND_AZURE_STORAGE_ACCOUNT_CONTAINER_NAME }}" \
+              -backend-config="key=terraform.tfstate"; then
+              exit 0
+            fi
+            echo "terraform init failed (attempt ${attempt}/3); retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Terraform ${{ inputs.terraform_action == 'destroy' && 'Destroy' || 'Apply' }}
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+
+          if command -v jq >/dev/null 2>&1; then
+            plan_json="$(terraform show -json tfplan)"
+            for var_name in panos_admin_password panos_vm_auth_key; do
+              secret_val="$(printf '%s' "$plan_json" | jq -r --arg v "$var_name" '.variables[$v].value // empty')"
+              if [ -n "$secret_val" ]; then
+                printf '::add-mask::%s\n' "$secret_val"
+              fi
+              unset secret_val
+            done
+            unset plan_json
+          fi
+
+          terraform apply \
+            -input=false \
+            -auto-approve \
+            tfplan
